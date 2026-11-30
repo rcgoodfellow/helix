@@ -4146,7 +4146,7 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
     TypableCommand {
         name: "review-mark",
         aliases: &[],
-        doc: "Toggle whether the changes under the selections are reviewed.",
+        doc: "Toggle whether the changes under the selections are reviewed. Selecting part of a change marks just that part.",
         fun: crate::review::review_mark,
         completer: CommandCompleter::none(),
         signature: Signature {

@@ -8,9 +8,11 @@
 //! * Added/changed lines get a green marker in the `marks` gutter, which
 //!   replaces the `diff` gutter in existing views while reviewing.
 //! * In normal mode `n`/`p` jump to the next/previous change (shadowing
-//!   search-next and paste while reviewing) and `M` marks the changes under the
-//!   cursor as reviewed (shown with a `✓` next to the change marker). Reviewed
-//!   changes are remembered per branch in the repository's git directory.
+//!   search-next and paste while reviewing) and `M` (also in select mode) marks the changes under the
+//!   cursor as reviewed (shown with a `✓` next to the change marker). Selecting
+//!   part of a change before pressing `M` breaks that part out to review it on
+//!   its own. Reviewed changes are remembered per branch in the repository's
+//!   git directory.
 //!
 //! The base is the merge base of the requested revision and `HEAD`, which is
 //! what a pull request against that revision shows.
@@ -23,7 +25,7 @@
 //! primitives.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -41,6 +43,7 @@ use helix_view::editor::{ConfigEvent, GutterType};
 use helix_view::events::{ConfigDidChange, DocumentDidChange, DocumentDidClose, DocumentDidOpen};
 use helix_view::graphics::Style;
 use helix_view::{Document, DocumentId, Editor};
+use serde::{Deserialize, Serialize};
 use tui::text::{Span, Spans};
 
 use crate::compositor::{self, Compositor};
@@ -62,6 +65,8 @@ const SCOPE_ADDED_COUNT: &str = "diff.plus";
 const SCOPE_REMOVED_COUNT: &str = "diff.minus";
 const MARKER: &str = "▍";
 const REVIEWED_MARKER: &str = "✓";
+/// Marks the further rows of reviewed pieces of split changes.
+const REVIEWED_CONTINUATION: &str = "│";
 const SCOPE_REVIEWED: &str = "ui.virtual.review.reviewed";
 
 /// Keybindings that are active while reviewing (same format as the `[keys]` config).
@@ -70,6 +75,10 @@ const KEYS: &str = r#"
 n = ":review-next"
 p = ":review-prev"
 M = ":review-mark"
+
+# selecting part of a change and marking it is common in select mode
+[select]
+M = [":review-mark", "collapse_selection", "normal_mode"]
 "#;
 
 /// Don't diff huge files on every keystroke.
@@ -87,9 +96,9 @@ struct Review {
     bases: HashMap<DocumentId, Base>,
     /// The changes of each reviewed document.
     hunks: HashMap<DocumentId, Vec<Hunk>>,
-    /// Keys of the changes marked as reviewed.
-    reviewed: HashSet<String>,
-    /// Where `reviewed` is saved, and the branch it is saved for.
+    /// Which changes are reviewed (and how changes are split for that).
+    marks: ReviewMarks,
+    /// Where `marks` are saved, and the branch they are saved for.
     store: PathBuf,
     branch: String,
     /// Whether the `marks` gutter replaced a `diff` gutter (or was appended).
@@ -179,7 +188,7 @@ impl Review {
             base,
             bases: HashMap::new(),
             hunks: HashMap::new(),
-            reviewed: load_reviewed(&store, &branch),
+            marks: load_marks(&store, &branch),
             store,
             branch,
             root,
@@ -287,16 +296,30 @@ impl Review {
         let (mut added_lines, mut removed_lines, mut reviewed_hunks) = (0, 0, 0);
         let mut layer = DecorationLayer::default();
         let mut hunks = Vec::new();
-        for (before, after, key) in keyed_hunks(&rel, base, text) {
-            let reviewed = self.reviewed.contains(&key);
+        for hunk in keyed_hunks(&rel, base, text, &self.marks.splits) {
+            let Hunk { before, after, .. } = &hunk;
+            let reviewed = self.marks.reviewed.contains(&hunk.key);
             reviewed_hunks += usize::from(reviewed);
             added_lines += after.len();
             removed_lines += before.len();
 
-            // the reviewed marker goes next to the first row of the hunk: the
-            // first removed line if there is one, otherwise the first added line
-            let reviewed_marker =
-                || Marker::new(if reviewed { REVIEWED_MARKER } else { " " }, SCOPE_REVIEWED);
+            // The reviewed marker goes next to the first row of the hunk: the
+            // first removed line if there is one, otherwise the first added
+            // line. Reviewed pieces of split changes continue it down to their
+            // last row to show where they end.
+            let first_row = if before.is_empty() {
+                Some(after.start)
+            } else {
+                None
+            };
+            let reviewed_marker = |first: bool| {
+                let text = match (reviewed, first) {
+                    (true, true) => REVIEWED_MARKER,
+                    (true, false) if hunk.split => REVIEWED_CONTINUATION,
+                    _ => " ",
+                };
+                Marker::new(text, SCOPE_REVIEWED)
+            };
             if !before.is_empty() {
                 // Virtual lines can only go *below* a line, so removals at the
                 // very top of the file are shown below the first line.
@@ -305,10 +328,10 @@ impl Review {
                     lines: before
                         .clone()
                         .map(|line| {
-                            let mut markers = vec![Marker::new(MARKER, SCOPE_REMOVED_MARKER)];
-                            if line == before.start {
-                                markers.push(reviewed_marker());
-                            }
+                            let markers = vec![
+                                Marker::new(MARKER, SCOPE_REMOVED_MARKER),
+                                reviewed_marker(line == before.start),
+                            ];
                             VirtualLine {
                                 text: line_text(base, line),
                                 scope: SCOPE_REMOVED_TEXT.into(),
@@ -328,14 +351,12 @@ impl Review {
                     line,
                     marker: Marker::new(MARKER, SCOPE_ADDED_MARKER),
                 });
-                if before.is_empty() && line == after.start {
-                    layer.gutter_marks.push(GutterMark {
-                        line,
-                        marker: reviewed_marker(),
-                    });
-                }
+                layer.gutter_marks.push(GutterMark {
+                    line,
+                    marker: reviewed_marker(first_row == Some(line)),
+                });
             }
-            hunks.push(Hunk { after, key });
+            hunks.push(hunk);
         }
         if !hunks.is_empty() {
             layer.status = vec![
@@ -351,16 +372,9 @@ impl Review {
         self.hunks.insert(doc.id(), hunks);
     }
 
-    /// Marks the hunks with the given keys as reviewed (or not) and saves that.
-    fn set_reviewed(&mut self, keys: Vec<String>, reviewed: bool) -> anyhow::Result<()> {
-        for key in keys {
-            if reviewed {
-                self.reviewed.insert(key);
-            } else {
-                self.reviewed.remove(&key);
-            }
-        }
-        save_reviewed(&self.store, &self.branch, &self.reviewed)
+    /// Saves the reviewed state.
+    fn save(&self) -> anyhow::Result<()> {
+        save_marks(&self.store, &self.branch, &self.marks)
     }
 
     /// Files changed between the base and the working tree (including untracked files).
@@ -883,7 +897,7 @@ fn push_files_picker(
     mut files: Vec<ChangedFile>,
     root: PathBuf,
     base: String,
-    reviewed: HashSet<String>,
+    marks: ReviewMarks,
 ) {
     // buffers may have unsaved changes
     let open_texts: HashMap<PathBuf, Rope> = editor
@@ -893,7 +907,7 @@ fn push_files_picker(
     jobs.callback(async move {
         let (files, root, base) = tokio::task::spawn_blocking(move || {
             for file in &mut files {
-                file.progress = review_progress(&root, &base, &file.path, &open_texts, &reviewed);
+                file.progress = review_progress(&root, &base, &file.path, &open_texts, &marks);
             }
             (files, root, base)
         })
@@ -915,7 +929,7 @@ fn review_progress(
     base: &str,
     path: &Path,
     open_texts: &HashMap<PathBuf, Rope>,
-    reviewed: &HashSet<String>,
+    marks: &ReviewMarks,
 ) -> Option<(usize, usize)> {
     let old = load_base(root, base, path)?;
     let new = working_copy(open_texts.get(path), path)?;
@@ -927,10 +941,10 @@ fn review_progress(
         .ok()?
         .to_string_lossy()
         .replace('\\', "/");
-    let hunks = keyed_hunks(&rel, &old, &new);
+    let hunks = keyed_hunks(&rel, &old, &new, &marks.splits);
     let done = hunks
         .iter()
-        .filter(|(_, _, key)| reviewed.contains(key))
+        .filter(|hunk| marks.reviewed.contains(&hunk.key))
         .count();
     Some((done, hunks.len()))
 }
@@ -938,11 +952,11 @@ fn review_progress(
 /// Starts (or restarts) a review against `base` and opens the changed files picker.
 fn start_review(editor: &mut Editor, jobs: &mut Jobs, base: Option<&str>) -> anyhow::Result<()> {
     let (files, root, base) = start_review_quietly(editor, base)?;
-    let reviewed = state()
+    let marks = state()
         .as_ref()
-        .map(|review| review.reviewed.clone())
+        .map(|review| review.marks.clone())
         .unwrap_or_default();
-    push_files_picker(editor, jobs, files, root, base, reviewed);
+    push_files_picker(editor, jobs, files, root, base, marks);
     Ok(())
 }
 
@@ -977,14 +991,14 @@ pub(crate) fn open_picker(editor: &mut Editor, jobs: &mut Jobs) -> anyhow::Resul
         drop(state);
         return start_review(editor, jobs, None);
     };
-    let (files, root, base, reviewed) = (
+    let (files, root, base, marks) = (
         review.changed_files()?,
         review.root.clone(),
         review.base.clone(),
-        review.reviewed.clone(),
+        review.marks.clone(),
     );
     drop(state);
-    push_files_picker(editor, jobs, files, root, base, reviewed);
+    push_files_picker(editor, jobs, files, root, base, marks);
     Ok(())
 }
 
@@ -1186,15 +1200,25 @@ pub(crate) fn open_search(
 
 // Reviewed state
 
-/// A change in a reviewed document.
+/// A change in a reviewed document, or a piece of one that was split to review
+/// it in parts.
 struct Hunk {
+    /// Lines in the base. Only the first piece of a split change has any.
+    before: std::ops::Range<usize>,
     /// Lines in the working copy (empty for pure removals, which are shown
     /// just above `after.start`).
     after: std::ops::Range<usize>,
     /// Identifies the change across sessions: a hash of the file path and the
     /// removed and added text, so it survives unrelated edits (but not edits
-    /// of the change itself).
+    /// of the change itself). Pieces are identified by the key of the whole
+    /// change and their line offsets in it.
     key: String,
+    /// The key of the whole change.
+    parent: String,
+    /// The first working copy line of the whole change.
+    parent_start: usize,
+    /// Whether this is a piece of a split change.
+    split: bool,
 }
 
 impl Hunk {
@@ -1210,40 +1234,75 @@ impl Hunk {
     }
 }
 
+/// Where changes are split, by the key of the change: the offsets (from the
+/// first added line of the change) of the added lines starting new pieces.
+type Splits = BTreeMap<String, BTreeSet<usize>>;
+
 /// The changes between `base` and `text` (of the file at repository path
-/// `rel`) as `(base lines, working copy lines, key)`. The key identifies the
-/// change for remembering whether it was reviewed, see [`Hunk::key`].
-fn keyed_hunks(
-    rel: &str,
-    base: &Rope,
-    text: &Rope,
-) -> Vec<(std::ops::Range<usize>, std::ops::Range<usize>, String)> {
+/// `rel`), split into pieces according to `splits`.
+fn keyed_hunks(rel: &str, base: &Rope, text: &Rope, splits: &Splits) -> Vec<Hunk> {
     // identical hunks in a file are told apart by their occurrence
     let mut occurrences: HashMap<String, usize> = HashMap::new();
-    helix_core::diff::line_hunks(base, text)
-        .into_iter()
-        .map(|(before, after)| {
-            let before = before.start as usize..before.end as usize;
-            let mut after = after.start as usize..after.end as usize;
-            if text.len_chars() == 0 {
-                // an empty document (e.g. a deleted file) has one empty line that isn't an addition
-                after.end = after.start;
-            }
-            let content_hash = sha256_hex(&format!(
-                "{rel}\0{}\0{}",
-                line_range_text(base, &before),
-                line_range_text(text, &after)
-            ));
-            let occurrence = occurrences.entry(content_hash.clone()).or_default();
-            let key = if *occurrence == 0 {
-                content_hash
-            } else {
-                sha256_hex(&format!("{content_hash}\0{occurrence}"))
-            };
-            *occurrence += 1;
-            (before, after, key)
-        })
-        .collect()
+    let mut hunks = Vec::new();
+    for (before, after) in helix_core::diff::line_hunks(base, text) {
+        let before = before.start as usize..before.end as usize;
+        let mut after = after.start as usize..after.end as usize;
+        if text.len_chars() == 0 {
+            // an empty document (e.g. a deleted file) has one empty line that isn't an addition
+            after.end = after.start;
+        }
+        let content_hash = sha256_hex(&format!(
+            "{rel}\0{}\0{}",
+            line_range_text(base, &before),
+            line_range_text(text, &after)
+        ));
+        let occurrence = occurrences.entry(content_hash.clone()).or_default();
+        let key = if *occurrence == 0 {
+            content_hash
+        } else {
+            sha256_hex(&format!("{content_hash}\0{occurrence}"))
+        };
+        *occurrence += 1;
+
+        let cuts: Vec<usize> = splits
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&offset| 0 < offset && offset < after.len())
+            .collect();
+        if cuts.is_empty() {
+            hunks.push(Hunk {
+                before,
+                after: after.clone(),
+                key: key.clone(),
+                parent: key,
+                parent_start: after.start,
+                split: false,
+            });
+            continue;
+        }
+        let bounds: Vec<usize> = std::iter::once(0)
+            .chain(cuts)
+            .chain(std::iter::once(after.len()))
+            .collect();
+        for (i, piece) in bounds.windows(2).enumerate() {
+            hunks.push(Hunk {
+                // the removed lines are shown above the first piece
+                before: if i == 0 {
+                    before.clone()
+                } else {
+                    before.end..before.end
+                },
+                after: after.start + piece[0]..after.start + piece[1],
+                key: sha256_hex(&format!("{key}\0{}\0{}", piece[0], piece[1])),
+                parent: key.clone(),
+                parent_start: after.start,
+                split: true,
+            });
+        }
+    }
+    hunks
 }
 
 /// The text of a range of lines.
@@ -1254,6 +1313,23 @@ fn line_range_text(text: &Rope, lines: &std::ops::Range<usize>) -> String {
         .to_string()
 }
 
+/// The reviewed state of a branch.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+struct ReviewMarks {
+    /// Keys of the changes (or pieces of changes) marked as reviewed.
+    #[serde(default)]
+    reviewed: BTreeSet<String>,
+    /// Changes that are reviewed in pieces.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    splits: Splits,
+}
+
+impl ReviewMarks {
+    fn is_empty(&self) -> bool {
+        self.reviewed.is_empty() && self.splits.is_empty()
+    }
+}
+
 /// Where reviewed changes are stored: a file in the repository's git directory
 /// (shared between worktrees, never committed), keyed by branch.
 fn review_store_path(root: &Path) -> anyhow::Result<PathBuf> {
@@ -1261,29 +1337,46 @@ fn review_store_path(root: &Path) -> anyhow::Result<PathBuf> {
     Ok(root.join(git_dir).join("helix-review.json"))
 }
 
-type ReviewStore = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+/// The reviewed state of each branch.
+type ReviewStore = BTreeMap<String, ReviewMarks>;
 
 fn load_store(path: &Path) -> ReviewStore {
+    /// Earlier versions stored just the reviewed keys.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Marks(ReviewMarks),
+        Keys(BTreeSet<String>),
+    }
     std::fs::read(path)
         .ok()
-        .and_then(|contents| serde_json::from_slice(&contents).ok())
+        .and_then(|contents| serde_json::from_slice::<BTreeMap<String, Stored>>(&contents).ok())
         .unwrap_or_default()
+        .into_iter()
+        .map(|(branch, stored)| {
+            let marks = match stored {
+                Stored::Marks(marks) => marks,
+                Stored::Keys(reviewed) => ReviewMarks {
+                    reviewed,
+                    ..Default::default()
+                },
+            };
+            (branch, marks)
+        })
+        .collect()
 }
 
-fn load_reviewed(path: &Path, branch: &str) -> HashSet<String> {
-    load_store(path)
-        .remove(branch)
-        .map(|keys| keys.into_iter().collect())
-        .unwrap_or_default()
+fn load_marks(path: &Path, branch: &str) -> ReviewMarks {
+    load_store(path).remove(branch).unwrap_or_default()
 }
 
-fn save_reviewed(path: &Path, branch: &str, reviewed: &HashSet<String>) -> anyhow::Result<()> {
+fn save_marks(path: &Path, branch: &str, marks: &ReviewMarks) -> anyhow::Result<()> {
     // other branches may have been reviewed by other instances meanwhile
     let mut store = load_store(path);
-    if reviewed.is_empty() {
+    if marks.is_empty() {
         store.remove(branch);
     } else {
-        store.insert(branch.to_string(), reviewed.iter().cloned().collect());
+        store.insert(branch.to_string(), marks.clone());
     }
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&store)?)?;
@@ -1293,43 +1386,125 @@ fn save_reviewed(path: &Path, branch: &str, reviewed: &HashSet<String>) -> anyho
 
 /// Toggles the reviewed state of the changes under the selections (or of all
 /// changes in the file). Marks them all as reviewed unless they all already are.
+///
+/// Selections that cover only part of a change (more than just the cursor)
+/// break that part out of the change first, so it can be reviewed on its own.
+/// Once all pieces of a change are in the same state they are joined again.
 fn toggle_reviewed(editor: &mut Editor, whole_file: bool) -> anyhow::Result<()> {
     let mut state = state();
     let review = state
         .as_mut()
         .context("not reviewing, start with :review")?;
     let (view, doc) = current!(editor);
-    let hunks = review
-        .hunks
-        .get(&doc.id())
-        .filter(|hunks| !hunks.is_empty())
-        .context("no changes in this file")?;
+    let doc_id = doc.id();
     let text = doc.text().slice(..);
-    let selected: Vec<std::ops::RangeInclusive<usize>> = doc
+    // the selected lines, and whether they were selected on purpose (rather
+    // than just being where the cursor is)
+    let selected: Vec<(std::ops::RangeInclusive<usize>, bool)> = doc
         .selection(view.id)
         .iter()
         .map(|range| {
             let (start, end) = range.line_range(text);
-            start..=end
+            (start..=end, range.len() > 1)
         })
         .collect();
-    let keys: Vec<String> = hunks
+    let hunks = review
+        .hunks
+        .get(&doc_id)
+        .filter(|hunks| !hunks.is_empty())
+        .context("no changes in this file")?;
+
+    // split the changes at the edges of the selections
+    let mut broken_up = Vec::new();
+    if !whole_file {
+        for hunk in hunks {
+            let cuts: BTreeSet<usize> = selected
+                .iter()
+                .filter(|(lines, explicit)| *explicit && hunk.touches(lines.clone()))
+                .flat_map(|(lines, _)| [*lines.start(), lines.end() + 1])
+                .filter(|cut| hunk.after.start < *cut && *cut < hunk.after.end)
+                .collect();
+            if !cuts.is_empty() {
+                let offsets = cuts.iter().map(|cut| cut - hunk.parent_start);
+                broken_up.push((hunk.parent.clone(), hunk.after.clone(), hunk.key.clone()));
+                review
+                    .marks
+                    .splits
+                    .entry(hunk.parent.clone())
+                    .or_default()
+                    .extend(offsets);
+            }
+        }
+    }
+    if !broken_up.is_empty() {
+        review.refresh(doc);
+        // the new pieces keep the state of what they were broken out of
+        let hunks = &review.hunks[&doc_id];
+        for (parent, lines, key) in broken_up {
+            if review.marks.reviewed.remove(&key) {
+                let pieces = hunks.iter().filter(|hunk| {
+                    hunk.parent == parent
+                        && lines.start <= hunk.after.start
+                        && hunk.after.end <= lines.end
+                });
+                for piece in pieces {
+                    review.marks.reviewed.insert(piece.key.clone());
+                }
+            }
+        }
+    }
+
+    let hunks = &review.hunks[&doc_id];
+    let keys: Vec<&String> = hunks
         .iter()
-        .filter(|hunk| whole_file || selected.iter().any(|lines| hunk.touches(lines.clone())))
-        .map(|hunk| hunk.key.clone())
+        .filter(|hunk| {
+            whole_file
+                || selected
+                    .iter()
+                    .any(|(lines, _)| hunk.touches(lines.clone()))
+        })
+        .map(|hunk| &hunk.key)
         .collect();
     if keys.is_empty() {
         bail!("no change under the cursor");
     }
-    let reviewed = !keys.iter().all(|key| review.reviewed.contains(key));
+    let reviewed = !keys.iter().all(|key| review.marks.reviewed.contains(*key));
     let count = keys.len();
-    review.set_reviewed(keys, reviewed)?;
+    for key in keys {
+        if reviewed {
+            review.marks.reviewed.insert(key.clone());
+        } else {
+            review.marks.reviewed.remove(key);
+        }
+    }
+
+    // join the pieces of changes that are all in the same state again
+    let mut pieces: HashMap<&String, Vec<&Hunk>> = HashMap::new();
+    for hunk in hunks.iter().filter(|hunk| hunk.split) {
+        pieces.entry(&hunk.parent).or_default().push(hunk);
+    }
+    for (parent, pieces) in pieces {
+        let states: HashSet<bool> = pieces
+            .iter()
+            .map(|piece| review.marks.reviewed.contains(&piece.key))
+            .collect();
+        if let [state] = states.into_iter().collect::<Vec<_>>()[..] {
+            for piece in pieces {
+                review.marks.reviewed.remove(&piece.key);
+            }
+            if state {
+                review.marks.reviewed.insert(parent.clone());
+            }
+            review.marks.splits.remove(parent);
+        }
+    }
+    review.save()?;
     review.refresh(doc);
 
-    let hunks = &review.hunks[&doc.id()];
+    let hunks = &review.hunks[&doc_id];
     let done = hunks
         .iter()
-        .filter(|hunk| review.reviewed.contains(&hunk.key))
+        .filter(|hunk| review.marks.reviewed.contains(&hunk.key))
         .count();
     let changes = if count == 1 { "change" } else { "changes" };
     let marked = if reviewed { "reviewed" } else { "not reviewed" };
@@ -1767,9 +1942,13 @@ mod tests {
 
     #[test]
     fn hunk_touches() {
-        let hunk = |after| super::Hunk {
+        let hunk = |after: std::ops::Range<usize>| super::Hunk {
+            before: 0..0,
+            parent_start: after.start,
             after,
             key: String::new(),
+            parent: String::new(),
+            split: false,
         };
         // added lines 3..5
         assert!(hunk(3..5).touches(4..=4));
@@ -1783,16 +1962,58 @@ mod tests {
 
     #[test]
     fn reviewed_store_roundtrip() {
+        use super::{load_marks, save_marks, ReviewMarks};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("helix-review.json");
-        assert!(super::load_reviewed(&path, "a").is_empty());
-        let keys: std::collections::HashSet<String> = ["x".to_string()].into();
-        super::save_reviewed(&path, "a", &keys).unwrap();
-        super::save_reviewed(&path, "b", &["y".to_string()].into()).unwrap();
-        assert_eq!(super::load_reviewed(&path, "a"), keys);
-        super::save_reviewed(&path, "a", &Default::default()).unwrap();
-        assert!(super::load_reviewed(&path, "a").is_empty());
-        assert_eq!(super::load_reviewed(&path, "b").len(), 1);
+        assert!(load_marks(&path, "a").is_empty());
+        let marks = ReviewMarks {
+            reviewed: ["x".to_string()].into(),
+            splits: [("x".to_string(), [2, 4].into())].into(),
+        };
+        save_marks(&path, "a", &marks).unwrap();
+        let other = ReviewMarks {
+            reviewed: ["y".to_string()].into(),
+            ..Default::default()
+        };
+        save_marks(&path, "b", &other).unwrap();
+        assert_eq!(load_marks(&path, "a"), marks);
+        save_marks(&path, "a", &Default::default()).unwrap();
+        assert!(load_marks(&path, "a").is_empty());
+        assert_eq!(load_marks(&path, "b"), other);
+
+        // the earlier format: just the reviewed keys
+        std::fs::write(&path, r#"{"c": ["z"]}"#).unwrap();
+        assert_eq!(load_marks(&path, "c").reviewed, ["z".to_string()].into());
+    }
+
+    #[test]
+    fn split_hunks() {
+        use helix_core::Rope;
+        let base = Rope::from("a\nb\nc\n");
+        let text = Rope::from("a\nx\ny\nz\nw\nc\n");
+        let whole = super::keyed_hunks("f", &base, &text, &Default::default());
+        assert_eq!(whole.len(), 1);
+        assert_eq!(
+            (whole[0].before.clone(), whole[0].after.clone()),
+            (1..2, 1..5)
+        );
+        assert!(!whole[0].split);
+        let parent = whole[0].key.clone();
+
+        // split after the first and third added lines
+        let splits = [(parent.clone(), [1, 3].into())].into();
+        let pieces = super::keyed_hunks("f", &base, &text, &splits);
+        let ranges: Vec<_> = pieces
+            .iter()
+            .map(|hunk| (hunk.before.clone(), hunk.after.clone()))
+            .collect();
+        assert_eq!(ranges, [(1..2, 1..2), (2..2, 2..4), (2..2, 4..5)]);
+        assert!(pieces
+            .iter()
+            .all(|hunk| hunk.split && hunk.parent == parent));
+        let keys: std::collections::HashSet<_> = pieces.iter().map(|hunk| &hunk.key).collect();
+        assert_eq!(keys.len(), 3);
+        assert!(!keys.contains(&parent));
     }
 
     #[test]
@@ -1838,5 +2059,6 @@ mod tests {
     fn keys_parse() {
         let keys: HashMap<Mode, KeyTrie> = toml::from_str(KEYS).unwrap();
         assert!(keys.contains_key(&Mode::Normal));
+        assert!(keys.contains_key(&Mode::Select));
     }
 }
