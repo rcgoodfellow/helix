@@ -4080,11 +4080,22 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
     TypableCommand {
         name: "review",
         aliases: &[],
-        doc: "Review the changes since the merge base of a revision (default: the main branch) and HEAD. Removed lines are shown inline, added lines are marked in the `marks` gutter.",
+        doc: "Review the changes since the merge base of a revision (default: the most likely base branch, see `:review-base`) and HEAD. Removed lines are shown inline, added lines are marked in the `marks` gutter.",
         fun: crate::review::review,
         completer: CommandCompleter::none(),
         signature: Signature {
             positionals: (0, Some(1)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
+        name: "review-base",
+        aliases: &[],
+        doc: "Pick the branch to review against, most likely first: the branch the current one is stacked on, then `main`/`master`, then branches by the same author.",
+        fun: crate::review::review_base,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
             ..Signature::DEFAULT
         },
     },

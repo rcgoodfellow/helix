@@ -504,9 +504,15 @@ fn count_lines(path: &Path) -> Option<usize> {
     Some(newlines + usize::from(contents.last().is_some_and(|&b| b != b'\n')))
 }
 
-/// The branch a review compares against when none is given: the remote's
-/// default branch if known, otherwise `main` or `master`.
+/// The most likely base branch of `HEAD` (see [`ranked_bases`]), falling back
+/// to the remote's default branch or `main`/`master`.
 fn default_base(root: &Path) -> anyhow::Result<String> {
+    if let Some(best) = ranked_bases(root)
+        .ok()
+        .and_then(|bases| bases.into_iter().next())
+    {
+        return Ok(best.name);
+    }
     if let Ok(remote_head) = git_string(
         root,
         &[
@@ -524,6 +530,371 @@ fn default_base(root: &Path) -> anyhow::Result<String> {
         .find(|branch| git(root, &["rev-parse", "--verify", "--quiet", branch]).is_ok())
         .map(String::from)
         .ok_or_else(|| anyhow!("could not determine the base branch, pass one to :review"))
+}
+
+// Base branches
+
+/// A branch that `HEAD` may be based on.
+#[derive(Clone, Debug)]
+struct BaseCandidate {
+    /// The branch name (`origin/…` for remote branches).
+    name: String,
+    /// The branch's last commit.
+    tip: String,
+    remote: bool,
+    /// Commits on `HEAD` that the branch doesn't have: what reviewing against
+    /// the branch shows.
+    behind: usize,
+    /// The branch's last commit is the one right before the first commit of
+    /// `HEAD`'s branch: `HEAD`'s branch was started on top of it (e.g. as the
+    /// next branch of a stack), and it hasn't changed since.
+    parent: bool,
+    /// The branch is called `main` or `master`.
+    main: bool,
+    /// The branch's last commit is by the author of most of `HEAD`'s commits.
+    same_author: bool,
+    /// Author email, commit time (unix seconds) and subject of the branch's
+    /// last commit.
+    email: String,
+    date: i64,
+    subject: String,
+}
+
+impl BaseCandidate {
+    /// How likely the branch is the base: the criteria in order of importance.
+    fn score(&self) -> u8 {
+        4 * u8::from(self.parent) + 2 * u8::from(self.main) + u8::from(self.same_author)
+    }
+}
+
+/// The local and remote branches `HEAD` may be based on, most likely first.
+///
+/// Branches are ranked by, in order: ending right before `HEAD`'s branch
+/// starts, being called `main` or `master`, and being by the author of most of
+/// `HEAD`'s commits. Ties go to branches with fewer commits to review, local
+/// branches, and recently updated branches.
+///
+/// The current branch, its remote counterparts and branches that already
+/// contain `HEAD` (nothing to review) are left out.
+fn ranked_bases(root: &Path) -> anyhow::Result<Vec<BaseCandidate>> {
+    let current = git_string(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+    let upstream = git_string(
+        root,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    )
+    .ok();
+
+    const FIELDS: &str =
+        "%(refname)%00%(objectname)%00%(authoremail)%00%(committerdate:unix)%00%(contents:subject)";
+    // `ahead-behind` needs git 2.41
+    let (output, counted) = match git(
+        root,
+        &[
+            "for-each-ref",
+            &format!("--format={FIELDS}%00%(ahead-behind:HEAD)"),
+            "refs/heads",
+            "refs/remotes",
+        ],
+    ) {
+        Ok(output) => (output, true),
+        Err(_) => (
+            git(
+                root,
+                &[
+                    "for-each-ref",
+                    &format!("--format={FIELDS}"),
+                    "refs/heads",
+                    "refs/remotes",
+                ],
+            )?,
+            false,
+        ),
+    };
+
+    let mut candidates = Vec::new();
+    for line in String::from_utf8_lossy(&output).lines() {
+        let fields: Vec<&str> = line.split('\0').collect();
+        let [refname, tip, email, date, subject, rest @ ..] = &fields[..] else {
+            continue;
+        };
+        let (name, remote) = if let Some(name) = refname.strip_prefix("refs/heads/") {
+            (name, false)
+        } else if let Some(name) = refname.strip_prefix("refs/remotes/") {
+            (name, true)
+        } else {
+            continue;
+        };
+        if name.ends_with("/HEAD") || upstream.as_deref() == Some(name) {
+            continue;
+        }
+        if let Some(current) = &current {
+            let short = if remote {
+                name.split_once('/').map_or(name, |(_, branch)| branch)
+            } else {
+                name
+            };
+            if short == current {
+                continue;
+            }
+        }
+        let counts = match rest.first() {
+            Some(counts) if counted => counts.to_string(),
+            _ => git_string(
+                root,
+                &[
+                    "rev-list",
+                    "--left-right",
+                    "--count",
+                    &format!("{refname}...HEAD"),
+                ],
+            )?
+            .replace('\t', " "),
+        };
+        // only the commits HEAD has matter (those of the branch don't show up in a review)
+        let Some(behind) = counts
+            .split_once(' ')
+            .and_then(|(_ahead, behind)| behind.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        if behind == 0 {
+            continue;
+        }
+        let short = name.rsplit('/').next().unwrap_or(name);
+        candidates.push(BaseCandidate {
+            name: name.to_string(),
+            tip: tip.to_string(),
+            remote,
+            behind,
+            parent: false,
+            main: matches!(short, "main" | "master") && (!remote || name.matches('/').count() == 1),
+            same_author: false,
+            email: email.trim_matches(['<', '>']).to_string(),
+            date: date.parse().unwrap_or_default(),
+            subject: subject.to_string(),
+        });
+    }
+
+    // a remote branch that is the same as the local one is listed just once
+    let local: HashSet<(String, String)> = candidates
+        .iter()
+        .filter(|candidate| !candidate.remote)
+        .map(|candidate| (candidate.name.clone(), candidate.tip.clone()))
+        .collect();
+    candidates.retain(|candidate| {
+        let branch = candidate
+            .name
+            .split_once('/')
+            .map_or(candidate.name.as_str(), |(_, branch)| branch);
+        !candidate.remote || !local.contains(&(branch.to_string(), candidate.tip.clone()))
+    });
+
+    let fork_point = fork_point(root, &candidates);
+
+    // the predominant author of the branch: of the commits that aren't on a
+    // main branch, or else the recent ones
+    let mains: Vec<&str> = candidates
+        .iter()
+        .filter(|candidate| candidate.main)
+        .map(|candidate| candidate.name.as_str())
+        .collect();
+    let mut args = vec!["log", "--no-merges", "--format=%ae", "-n", "200", "HEAD"];
+    if mains.is_empty() {
+        args[4] = "50";
+    } else {
+        args.push("--not");
+        args.extend(mains);
+    }
+    let mut authors: HashMap<String, usize> = HashMap::new();
+    for author in git_string(root, &args).unwrap_or_default().lines() {
+        *authors.entry(author.to_string()).or_default() += 1;
+    }
+    let author = authors
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(author, _)| author);
+
+    for candidate in &mut candidates {
+        candidate.same_author = author.as_deref() == Some(candidate.email.as_str());
+        candidate.parent = fork_point.as_deref() == Some(candidate.tip.as_str());
+    }
+    candidates.sort_by(|a, b| {
+        b.score()
+            .cmp(&a.score())
+            .then(a.behind.cmp(&b.behind))
+            .then(a.remote.cmp(&b.remote))
+            .then(b.date.cmp(&a.date))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(candidates)
+}
+
+/// The commit right before the first commit of `HEAD`'s branch: the parent of
+/// the oldest commit (following first parents) that none of the `others` has.
+fn fork_point(root: &Path, others: &[BaseCandidate]) -> Option<String> {
+    use std::io::Write as _;
+    let mut child = Command::new("git")
+        .args(["rev-list", "--first-parent", "--reverse", "--stdin"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut revs = String::from("HEAD\n");
+    for other in others {
+        revs.push('^');
+        revs.push_str(&other.tip);
+        revs.push('\n');
+    }
+    // write from another thread so a full stdout pipe can't block us
+    let mut stdin = child.stdin.take()?;
+    let writer = std::thread::spawn(move || stdin.write_all(revs.as_bytes()));
+    let output = child.wait_with_output().ok()?;
+    let _ = writer.join();
+    if !output.status.success() {
+        return None;
+    }
+    let first = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()?
+        .to_string();
+    git_string(
+        root,
+        &["rev-parse", "--verify", "--quiet", &format!("{first}^1")],
+    )
+    .ok()
+}
+
+/// How long ago `date` (unix seconds) was, briefly.
+fn age(date: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs() as i64);
+    let secs = (now - date).max(0);
+    match secs {
+        0..3600 => format!("{}m ago", secs / 60),
+        3600..86400 => format!("{}h ago", secs / 3600),
+        86400..2_592_000 => format!("{}d ago", secs / 86400),
+        2_592_000..31_536_000 => format!("{}mo ago", secs / 2_592_000),
+        _ => format!("{}y ago", secs / 31_536_000),
+    }
+}
+
+struct BasePickerData {
+    current: Option<String>,
+    added: Style,
+    reasons: Style,
+    dim: Style,
+}
+
+fn base_picker(
+    editor: &Editor,
+    candidates: Vec<BaseCandidate>,
+    current: Option<String>,
+) -> Picker<BaseCandidate, BasePickerData> {
+    let columns = [
+        PickerColumn::new("branch", |base: &BaseCandidate, data: &BasePickerData| {
+            let marker = if data.current.as_deref() == Some(base.name.as_str()) {
+                "● "
+            } else {
+                "  "
+            };
+            format!("{marker}{}", base.name).into()
+        }),
+        PickerColumn::new("updated", |base: &BaseCandidate, data: &BasePickerData| {
+            Span::styled(age(base.date), data.dim).into()
+        })
+        .without_filtering(),
+        PickerColumn::new("commits", |base: &BaseCandidate, data: &BasePickerData| {
+            let commits = if base.behind == 1 {
+                "commit"
+            } else {
+                "commits"
+            };
+            Span::styled(format!("{} {commits}", base.behind), data.added).into()
+        })
+        .without_filtering(),
+        PickerColumn::new("why", |base: &BaseCandidate, data: &BasePickerData| {
+            let reasons: Vec<&str> = [
+                (base.parent, "stacked on"),
+                (base.main, "main"),
+                (base.same_author, "same author"),
+            ]
+            .into_iter()
+            .filter_map(|(applies, reason)| applies.then_some(reason))
+            .collect();
+            Span::styled(reasons.join(", "), data.reasons).into()
+        }),
+        PickerColumn::new("last commit", |base: &BaseCandidate, _: &BasePickerData| {
+            base.subject.clone().into()
+        }),
+    ];
+    let data = BasePickerData {
+        current,
+        added: editor.theme.get("diff.plus"),
+        reasons: editor.theme.get("ui.text.focus"),
+        dim: editor.theme.get("ui.virtual"),
+    };
+    Picker::new(
+        columns,
+        0,
+        candidates,
+        data,
+        |cx, base: &BaseCandidate, _action| {
+            if let Err(err) = start_review(cx.editor, cx.jobs, Some(&base.name)) {
+                cx.editor.set_error(format!("{err}"));
+            }
+        },
+    )
+}
+
+/// `:review-base`: pick the branch to review against, most likely first.
+pub(crate) fn review_base(
+    cx: &mut compositor::Context,
+    _args: helix_core::command_line::Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event != PromptEvent::Validate {
+        return Ok(());
+    }
+    let cwd = helix_stdx::env::current_working_dir();
+    if !cx
+        .editor
+        .workspace_trust
+        .query(&helix_loader::find_workspace_in(&cwd).0, TrustQuery::Git)
+        .is_trusted()
+    {
+        bail!("this runs git, which requires a trusted workspace (see :workspace-trust)");
+    }
+    let root = helix_stdx::path::canonicalize(PathBuf::from(git_string(
+        &cwd,
+        &["rev-parse", "--show-toplevel"],
+    )?));
+    let current = state()
+        .as_ref()
+        .filter(|review| review.root == root)
+        .map(|review| review.base_name.clone());
+
+    cx.jobs.callback(async move {
+        let candidates = tokio::task::spawn_blocking(move || ranked_bases(&root)).await??;
+        if candidates.is_empty() {
+            bail!("no branches to review against");
+        }
+        let call: job::Callback = Callback::EditorCompositor(Box::new(
+            move |editor: &mut Editor, compositor: &mut Compositor| {
+                let picker = base_picker(editor, candidates, current);
+                compositor.push(Box::new(overlaid(picker)));
+            },
+        ));
+        Ok(call)
+    });
+    Ok(())
 }
 
 fn update_config(editor: &Editor, config: helix_view::editor::Config) {
@@ -2045,6 +2416,83 @@ mod tests {
             expected
         );
         assert_eq!(remote_web_url("/some/local/path"), None);
+    }
+
+    #[test]
+    fn ranks_stacked_bases() {
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let commit = |author: &str, message: &str| {
+            git(&[
+                "-c",
+                &format!("user.name={author}"),
+                "-c",
+                &format!("user.email={author}@example.com"),
+                "commit",
+                "--allow-empty",
+                "-qm",
+                message,
+            ])
+        };
+        let names = || -> Vec<String> {
+            super::ranked_bases(root)
+                .unwrap()
+                .into_iter()
+                .map(|base| base.name)
+                .collect()
+        };
+        git(&["init", "-qb", "master"]);
+        commit("other", "init");
+        git(&["checkout", "-qb", "unrelated"]);
+        commit("other", "unrelated");
+        git(&["checkout", "-qb", "mine-elsewhere", "master"]);
+        commit("me", "elsewhere");
+        git(&["checkout", "-qb", "a", "master"]);
+        commit("me", "a1");
+        commit("me", "a2");
+        git(&["checkout", "-qb", "b"]);
+        commit("me", "b1");
+        // master moves on
+        git(&["checkout", "-q", "master"]);
+        commit("other", "more");
+
+        // a remote with copies of master (same) and a (outdated)
+        git(&["update-ref", "refs/remotes/origin/master", "master"]);
+        git(&["update-ref", "refs/remotes/origin/a", "a~1"]);
+
+        // b is stacked on a, which is stacked on master
+        git(&["checkout", "-q", "b"]);
+        assert_eq!(
+            names(),
+            ["a", "master", "origin/a", "mine-elsewhere", "unrelated"]
+        );
+        assert_eq!(super::default_base(root).unwrap(), "a");
+        let stacked = super::ranked_bases(root).unwrap();
+        assert!(stacked[0].parent && stacked.iter().skip(1).all(|base| !base.parent));
+
+        git(&["checkout", "-q", "a"]);
+        // b contains a, so there is nothing to review against it
+        assert_eq!(names(), ["master", "mine-elsewhere", "unrelated"]);
+
+        // once a moves on, b is no longer right on top of it
+        commit("me", "a3");
+        git(&["checkout", "-q", "b"]);
+        // origin/a differs from a now, so both are listed
+        assert_eq!(
+            names(),
+            ["master", "a", "origin/a", "mine-elsewhere", "unrelated"]
+        );
     }
 
     #[test]

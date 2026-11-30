@@ -97,7 +97,8 @@
 | `:read`, `:r` | Load a file into buffer |
 | `:echo` | Prints the given arguments to the statusline. |
 | `:noop` | Does nothing. |
-| `:review` | Review the changes since the merge base of a revision (default: the main branch) and HEAD. Removed lines are shown inline, added lines are marked in the `marks` gutter. |
+| `:review` | Review the changes since the merge base of a revision (default: the most likely base branch, see `:review-base`) and HEAD. Removed lines are shown inline, added lines are marked in the `marks` gutter. |
+| `:review-base` | Pick the branch to review against, most likely first: the branch the current one is stacked on, then `main`/`master`, then branches by the same author. |
 | `:review-files` | Pick one of the files changed in the current review, starting a review against the default base if there is none. |
 | `:review-next` | Go to the next change in the current review. |
 | `:review-prev` | Go to the previous change in the current review. |
