@@ -108,6 +108,8 @@ struct Review {
     /// Where `marks` are saved, and the branch they are saved for.
     store: PathBuf,
     branch: String,
+    /// The file last opened from the changed files picker.
+    last_file: Option<PathBuf>,
     /// Whether the `marks` gutter replaced a `diff` gutter (or was appended).
     replaced_diff_gutter: bool,
 }
@@ -199,6 +201,7 @@ impl Review {
             store,
             branch,
             root,
+            last_file: None,
             replaced_diff_gutter: false,
         };
         let loader = editor.syn_loader.load_full();
@@ -1096,6 +1099,10 @@ fn changed_files_picker(
         // Deleted files open as an empty buffer, which shows the whole file as removed.
         if let Err(err) = cx.editor.open(&file.path, action) {
             cx.editor.set_error(format!("{err}"));
+            return;
+        }
+        if let Some(review) = state().as_mut() {
+            review.last_file = Some(file.path.clone());
         }
     })
     .with_preview(|_editor, file| Some((file.path.as_path().into(), None)))
@@ -1386,7 +1393,18 @@ fn push_files_picker(
         // the picker isn't `Send`, so it is created in the callback
         let call: job::Callback = Callback::EditorCompositor(Box::new(
             move |editor: &mut Editor, compositor: &mut Compositor| {
-                let picker = changed_files_picker(editor, files, root, base);
+                // pick up where the review left off: the file being viewed,
+                // or else the one last opened from the picker
+                let current = doc!(editor).path().map(|path| path.to_path_buf());
+                let last = state().as_ref().and_then(|review| review.last_file.clone());
+                let position = |path: Option<&PathBuf>| {
+                    path.and_then(|path| files.iter().position(|file| file.path == *path))
+                };
+                let cursor = position(current.as_ref())
+                    .or_else(|| position(last.as_ref()))
+                    .unwrap_or_default();
+                let picker = changed_files_picker(editor, files, root, base)
+                    .with_initial_cursor(cursor as u32);
                 compositor.push(Box::new(overlaid(picker)));
             },
         ));
