@@ -47,6 +47,7 @@ use helix_core::{
 use helix_view::{
     editor::Action,
     graphics::{CursorKind, Margin, Modifier, Rect},
+    input::KeyEvent,
     theme::Style,
     view::ViewPosition,
     Document, DocumentId, Editor,
@@ -81,6 +82,8 @@ impl From<DocumentId> for PathOrId<'_> {
 type FileCallback<T> = Box<dyn for<'a> Fn(&'a Editor, &'a T) -> Option<FileLocation<'a>>>;
 /// Given an item, returns styled text to show in the preview panel.
 type TextPreviewCallback<T> = Box<dyn Fn(&Editor, &T) -> Option<Arc<Vec<Spans<'static>>>>>;
+type JumpPredicate<T> = Box<dyn Fn(&T) -> bool>;
+type KeyAction<T> = Box<dyn Fn(&mut Context, &T)>;
 
 /// File path and range of lines (used to align and highlight lines)
 pub type FileLocation<'a> = (PathOrId<'a>, Option<(usize, usize)>);
@@ -270,6 +273,10 @@ pub struct Picker<T: 'static + Send + Sync, D: 'static> {
     file_fn: Option<FileCallback<T>>,
     /// Given an item in the picker, return styled text to show instead of a file.
     text_preview_fn: Option<TextPreviewCallback<T>>,
+    /// Keys that move the cursor to the next item matching a predicate.
+    jumps: Vec<(KeyEvent, JumpPredicate<T>)>,
+    /// Keys that run an action on the selected item, keeping the picker open.
+    key_actions: Vec<(KeyEvent, KeyAction<T>)>,
     /// An event handler for syntax highlighting the currently previewed file.
     preview_highlight_handler: Sender<Arc<Path>>,
     dynamic_query_handler: Option<Sender<DynamicQueryChange>>,
@@ -397,6 +404,8 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
             read_buffer: Vec::with_capacity(1024),
             file_fn: None,
             text_preview_fn: None,
+            jumps: Vec::new(),
+            key_actions: Vec::new(),
             preview_highlight_handler: PreviewHighlightHandler::<T, D>::default().spawn(),
             dynamic_query_handler: None,
         }
@@ -438,6 +447,40 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
     ) -> Self {
         self.text_preview_fn = Some(Box::new(preview_fn));
         self
+    }
+
+    /// Makes `key` move the cursor to the next (matching) item for which
+    /// `predicate` holds, wrapping around at the end. The key takes precedence
+    /// over the picker's own bindings.
+    pub fn with_jump(mut self, key: KeyEvent, predicate: impl Fn(&T) -> bool + 'static) -> Self {
+        self.jumps.push((key, Box::new(predicate)));
+        self
+    }
+
+    /// Makes `key` run `action` on the selected item. The picker stays open
+    /// (items with interior mutability can show the result). The key takes
+    /// precedence over the picker's own bindings.
+    pub fn with_key(mut self, key: KeyEvent, action: impl Fn(&mut Context, &T) + 'static) -> Self {
+        self.key_actions.push((key, Box::new(action)));
+        self
+    }
+
+    /// Moves the cursor to the next item after it for which `predicate`
+    /// holds, wrapping around. Returns whether there is such an item.
+    pub fn jump_to_next(&mut self, predicate: impl Fn(&T) -> bool) -> bool {
+        let snapshot = self.matcher.snapshot();
+        let len = snapshot.matched_item_count();
+        let next = (1..=len)
+            .map(|offset| (self.cursor + offset) % len.max(1))
+            .find(|&idx| {
+                snapshot
+                    .get_matched_item(idx)
+                    .is_some_and(|item| predicate(item.data))
+            });
+        if let Some(idx) = next {
+            self.cursor = idx;
+        }
+        next.is_some()
     }
 
     /// Truncates long cells at the end instead of the start (the default, which
@@ -1128,6 +1171,19 @@ impl<I: 'static + Send + Sync, D: 'static + Send + Sync> Component for Picker<I,
                 };
             EventResult::Consumed(Some(callback))
         };
+
+        if let Some(idx) = self.jumps.iter().position(|(key, _)| *key == key_event) {
+            let jumps = std::mem::take(&mut self.jumps);
+            self.jump_to_next(&jumps[idx].1);
+            self.jumps = jumps;
+            return EventResult::Consumed(None);
+        }
+        if let Some((_, action)) = self.key_actions.iter().find(|(key, _)| *key == key_event) {
+            if let Some(item) = self.selection() {
+                action(ctx, item);
+            }
+            return EventResult::Consumed(None);
+        }
 
         match key_event {
             shift!(Tab) | key!(Up) | ctrl!('p') => {

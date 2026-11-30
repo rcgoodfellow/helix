@@ -16,6 +16,10 @@
 //!   its own. Reviewed changes are remembered per branch in the repository's
 //!   git directory.
 //!
+//! * In the changed files picker, Ctrl-r goes to the next file that isn't
+//!   fully reviewed and Ctrl-m marks a whole file as reviewed (or not), unless
+//!   it is partially reviewed.
+//!
 //! The base is the merge base of the requested revision and `HEAD`, which is
 //! what a pull request against that revision shows.
 //!
@@ -412,7 +416,7 @@ impl Review {
                     _ => FileStatus::Modified,
                 },
                 line_counts: line_counts.get(path).copied().flatten(),
-                progress: None,
+                progress: Progress::default(),
                 path: self.root.join(String::from_utf8_lossy(path).as_ref()),
             });
         }
@@ -429,7 +433,7 @@ impl Review {
                     ChangedFile {
                         status: FileStatus::Added,
                         line_counts: count_lines(&path).map(|lines| (lines, 0)),
-                        progress: None,
+                        progress: Progress::default(),
                         path,
                     }
                 }),
@@ -941,8 +945,81 @@ struct ChangedFile {
     /// Added and removed lines, `None` for binary files.
     line_counts: Option<(usize, usize)>,
     /// Reviewed and total changes (hunks), if known.
-    progress: Option<(usize, usize)>,
+    progress: Progress,
     path: PathBuf,
+}
+
+/// Reviewed and total changes (hunks) of a changed file, if known. Updated in
+/// place when the file is marked from the picker.
+#[derive(Default)]
+struct Progress(Mutex<Option<(usize, usize)>>);
+
+impl Progress {
+    fn get(&self) -> Option<(usize, usize)> {
+        *self.0.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn set(&self, progress: Option<(usize, usize)>) {
+        *self.0.lock().unwrap_or_else(|err| err.into_inner()) = progress;
+    }
+}
+
+/// Marks all changes of the file at `path` as reviewed if none are, or as not
+/// reviewed if all are. Partially reviewed files are left alone. Returns the
+/// new progress of the file.
+fn toggle_file_reviewed(editor: &mut Editor, path: &Path) -> anyhow::Result<(usize, usize)> {
+    let mut state = state();
+    let review = state
+        .as_mut()
+        .context("not reviewing, start with :review")?;
+    let rel = path
+        .strip_prefix(&review.root)
+        .context("file is not in the repository")?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let old = review
+        .load_base(path)
+        .with_context(|| format!("can't load {rel} from the base"))?;
+    let open = editor.document_by_path(path).map(|doc| doc.text().clone());
+    let new = working_copy(open.as_ref(), path).with_context(|| format!("can't read {rel}"))?;
+    if old.len_lines() > MAX_DIFF_LINES || new.len_lines() > MAX_DIFF_LINES {
+        bail!("{rel} is too large to review");
+    }
+    let hunks = keyed_hunks(&rel, &old, &new, &review.marks.splits);
+    let done = hunks
+        .iter()
+        .filter(|hunk| review.marks.reviewed.contains(&hunk.key))
+        .count();
+    if hunks.is_empty() {
+        bail!("{rel} has no changes");
+    }
+    if 0 < done && done < hunks.len() {
+        bail!(
+            "{rel} is partially reviewed ({done}/{}), mark its changes in the file",
+            hunks.len()
+        );
+    }
+    let reviewed = done == 0;
+
+    // the whole changes are marked, so their pieces are joined again
+    let parents: HashSet<&String> = hunks.iter().map(|hunk| &hunk.parent).collect();
+    for hunk in &hunks {
+        review.marks.reviewed.remove(&hunk.key);
+    }
+    for parent in &parents {
+        review.marks.splits.remove(*parent);
+        if reviewed {
+            review.marks.reviewed.insert((*parent).clone());
+        }
+    }
+    review.save()?;
+    if let Some(doc) = editor.document_by_path_mut(path) {
+        review.refresh(doc);
+    }
+    let total = parents.len();
+    let marked = if reviewed { "reviewed" } else { "not reviewed" };
+    editor.set_status(format!("Marked {rel} as {marked}"));
+    Ok((if reviewed { total } else { 0 }, total))
 }
 
 struct PickerData {
@@ -983,7 +1060,7 @@ fn changed_files_picker(
             .into()
         }),
         PickerColumn::new("reviewed", |file: &ChangedFile, data: &PickerData| {
-            match file.progress {
+            match file.progress.get() {
                 Some((done, total)) if total > 0 => {
                     let percent = done * 100 / total;
                     let style = if done == total {
@@ -1022,6 +1099,20 @@ fn changed_files_picker(
         }
     })
     .with_preview(|_editor, file| Some((file.path.as_path().into(), None)))
+    // Ctrl-r: the next file that isn't fully reviewed
+    .with_jump(crate::ctrl!('r'), |file: &ChangedFile| {
+        file.progress
+            .get()
+            .is_some_and(|(done, total)| done < total)
+    })
+    // Ctrl-m: toggle the whole file, unless it's partially reviewed
+    .with_key(
+        crate::ctrl!('m'),
+        |cx, file: &ChangedFile| match toggle_file_reviewed(cx.editor, &file.path) {
+            Ok(progress) => file.progress.set(Some(progress)),
+            Err(err) => cx.editor.set_error(err.to_string()),
+        },
+    )
     .with_text_preview(move |editor, file| {
         preview_cache
             .borrow_mut()
@@ -1281,7 +1372,13 @@ fn push_files_picker(
     jobs.callback(async move {
         let (files, root, base) = tokio::task::spawn_blocking(move || {
             for file in &mut files {
-                file.progress = review_progress(&root, &base, &file.path, &open_texts, &marks);
+                file.progress.set(review_progress(
+                    &root,
+                    &base,
+                    &file.path,
+                    &open_texts,
+                    &marks,
+                ));
             }
             (files, root, base)
         })
