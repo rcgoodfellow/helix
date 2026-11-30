@@ -7,8 +7,10 @@
 //!   numbers, not selectable) with a red gutter marker.
 //! * Added/changed lines get a green marker in the `marks` gutter, which
 //!   replaces the `diff` gutter in existing views while reviewing.
-//! * In normal mode `N`/`P` jump to the next/previous change (shadowing
-//!   search-previous and paste-before while reviewing) and `M` (also in select mode) marks the changes under the
+//! * In normal mode `N`/`P` jump to the next/previous change and `R` to the
+//!   next change that isn't reviewed yet, wrapping around (shadowing
+//!   search-previous, paste-before and replace-with-yanked while reviewing).
+//!   `M` (also in select mode) marks the changes under the
 //!   cursor as reviewed (shown with a `✓` next to the change marker). Selecting
 //!   part of a change before pressing `M` breaks that part out to review it on
 //!   its own. Reviewed changes are remembered per branch in the repository's
@@ -75,6 +77,7 @@ const KEYS: &str = r#"
 N = ":review-next"
 P = ":review-prev"
 M = ":review-mark"
+R = ":review-next-unreviewed"
 
 # selecting part of a change and marking it is common in select mode
 [select]
@@ -1972,6 +1975,19 @@ pub(crate) fn review_prev(
     Ok(())
 }
 
+/// `:review-next-unreviewed`: go to the next change in the file that isn't
+/// marked as reviewed, wrapping around at the end of the file.
+pub(crate) fn review_next_unreviewed(
+    cx: &mut compositor::Context,
+    _args: helix_core::command_line::Args,
+    event: PromptEvent,
+) -> anyhow::Result<()> {
+    if event == PromptEvent::Validate {
+        goto_unreviewed(cx.editor)?;
+    }
+    Ok(())
+}
+
 /// `:review-line [pr]`: opens (or, over SSH, copies) a GitHub link to the diff
 /// at the line under the cursor.
 ///
@@ -2301,6 +2317,43 @@ fn goto_hunk(editor: &mut Editor, forward: bool) -> anyhow::Result<()> {
     view.push_jump(doc);
     doc.set_selection(view.id, Selection::point(pos));
     helix_view::align_view(doc, view, helix_view::Align::Center);
+    Ok(())
+}
+
+fn goto_unreviewed(editor: &mut Editor) -> anyhow::Result<()> {
+    let state = state();
+    let review = state
+        .as_ref()
+        .context("not reviewing, start with :review")?;
+    let (view, doc) = current!(editor);
+    let hunks = review
+        .hunks
+        .get(&doc.id())
+        .filter(|hunks| !hunks.is_empty())
+        .context("no changes in this file")?;
+    let text = doc.text().slice(..);
+    let last_line = text.len_lines().saturating_sub(1);
+    let lines: Vec<usize> = hunks
+        .iter()
+        .filter(|hunk| !review.marks.reviewed.contains(&hunk.key))
+        .map(|hunk| hunk.after.start.min(last_line))
+        .collect();
+    let (Some(&first), left) = (lines.first(), lines.len()) else {
+        bail!("all changes in this file are reviewed");
+    };
+    let cursor_line = doc.selection(view.id).primary().cursor_line(text);
+    let (line, wrapped) = match lines.iter().find(|&&line| line > cursor_line) {
+        Some(&line) => (line, false),
+        None => (first, true),
+    };
+    let pos = text.line_to_char(line);
+    view.push_jump(doc);
+    doc.set_selection(view.id, Selection::point(pos));
+    helix_view::align_view(doc, view, helix_view::Align::Center);
+
+    let changes = if left == 1 { "change" } else { "changes" };
+    let wrapped = if wrapped { "wrapped around, " } else { "" };
+    editor.set_status(format!("{wrapped}{left} unreviewed {changes} in this file"));
     Ok(())
 }
 

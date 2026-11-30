@@ -4122,6 +4122,17 @@ pub const TYPABLE_COMMAND_LIST: &[TypableCommand] = &[
         },
     },
     TypableCommand {
+        name: "review-next-unreviewed",
+        aliases: &[],
+        doc: "Go to the next change in the file that isn't marked as reviewed, wrapping around at the end of the file.",
+        fun: crate::review::review_next_unreviewed,
+        completer: CommandCompleter::none(),
+        signature: Signature {
+            positionals: (0, Some(0)),
+            ..Signature::DEFAULT
+        },
+    },
+    TypableCommand {
         name: "review-prev",
         aliases: &[],
         doc: "Go to the previous change in the current review.",

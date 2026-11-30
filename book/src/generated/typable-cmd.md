@@ -101,6 +101,7 @@
 | `:review-base` | Pick the branch to review against, most likely first: the branch the current one is stacked on, then `main`/`master`, then branches by the same author. |
 | `:review-files` | Pick one of the files changed in the current review, starting a review against the default base if there is none. |
 | `:review-next` | Go to the next change in the current review. |
+| `:review-next-unreviewed` | Go to the next change in the file that isn't marked as reviewed, wrapping around at the end of the file. |
 | `:review-prev` | Go to the previous change in the current review. |
 | `:review-line` | Open the GitHub diff at the line under the cursor: the pull request given as argument (remembered for the branch) or found with the `gh` CLI if installed, otherwise GitHub's compare view of the branch. Over SSH the link is copied to the clipboard instead. |
 | `:review-search` | Search the added and removed lines of all files in the review (starting a review against the default base if there is none). Optionally takes an initial query. |
