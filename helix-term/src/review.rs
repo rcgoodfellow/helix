@@ -7,8 +7,8 @@
 //!   numbers, not selectable) with a red gutter marker.
 //! * Added/changed lines get a green marker in the `marks` gutter, which
 //!   replaces the `diff` gutter in existing views while reviewing.
-//! * In normal mode `n`/`p` jump to the next/previous change (shadowing
-//!   search-next and paste while reviewing) and `M` (also in select mode) marks the changes under the
+//! * In normal mode `N`/`P` jump to the next/previous change (shadowing
+//!   search-previous and paste-before while reviewing) and `M` (also in select mode) marks the changes under the
 //!   cursor as reviewed (shown with a `✓` next to the change marker). Selecting
 //!   part of a change before pressing `M` breaks that part out to review it on
 //!   its own. Reviewed changes are remembered per branch in the repository's
@@ -72,8 +72,8 @@ const SCOPE_REVIEWED: &str = "ui.virtual.review.reviewed";
 /// Keybindings that are active while reviewing (same format as the `[keys]` config).
 const KEYS: &str = r#"
 [normal]
-n = ":review-next"
-p = ":review-prev"
+N = ":review-next"
+P = ":review-prev"
 M = ":review-mark"
 
 # selecting part of a change and marking it is common in select mode
