@@ -556,8 +556,9 @@ struct BaseCandidate {
     /// the branch shows.
     behind: usize,
     /// The branch's last commit is the one right before the first commit of
-    /// `HEAD`'s branch: `HEAD`'s branch was started on top of it (e.g. as the
-    /// next branch of a stack), and it hasn't changed since.
+    /// `HEAD`'s branch, or the one `HEAD`'s branch most recently merged in:
+    /// `HEAD`'s branch was started on top of it (e.g. as the next branch of a
+    /// stack) or merged it forward, and it hasn't changed since.
     parent: bool,
     /// The branch is called `main` or `master`.
     main: bool,
@@ -744,12 +745,15 @@ fn ranked_bases(root: &Path) -> anyhow::Result<Vec<BaseCandidate>> {
     Ok(candidates)
 }
 
-/// The commit right before the first commit of `HEAD`'s branch: the parent of
-/// the oldest commit (following first parents) that none of the `others` has.
+/// Where `HEAD`'s branch last took in commits from elsewhere: the commit
+/// merged in by its newest merge of another branch (stacks are often kept
+/// current by merging the branch below forward), or else the commit right
+/// before the branch's first commit. Only commits that none of the `others`
+/// has count as the branch's own (following first parents).
 fn fork_point(root: &Path, others: &[BaseCandidate]) -> Option<String> {
     use std::io::Write as _;
     let mut child = Command::new("git")
-        .args(["rev-list", "--first-parent", "--reverse", "--stdin"])
+        .args(["rev-list", "--first-parent", "--parents", "--stdin"])
         .current_dir(root)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -770,15 +774,24 @@ fn fork_point(root: &Path, others: &[BaseCandidate]) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let first = String::from_utf8_lossy(&output.stdout)
+    let output = String::from_utf8_lossy(&output.stdout);
+    let commits: Vec<Vec<&str>> = output
         .lines()
-        .next()?
-        .to_string();
-    git_string(
-        root,
-        &["rev-parse", "--verify", "--quiet", &format!("{first}^1")],
-    )
-    .ok()
+        .map(|line| line.split(' ').collect())
+        .collect();
+    let own: HashSet<&str> = commits
+        .iter()
+        .filter_map(|commit| commit.first().copied())
+        .collect();
+    // newest first; a merge's merged-in parents before its first parent
+    commits.iter().find_map(|commit| {
+        commit
+            .iter()
+            .skip(1)
+            .rev()
+            .find(|parent| !own.contains(*parent))
+            .map(|parent| parent.to_string())
+    })
 }
 
 /// How long ago `date` (unix seconds) was, briefly.
@@ -2661,6 +2674,37 @@ mod tests {
             names(),
             ["master", "a", "origin/a", "mine-elsewhere", "unrelated"]
         );
+
+        // until b takes it in by merging a forward
+        git(&[
+            "-c",
+            "user.name=me",
+            "-c",
+            "user.email=me@example.com",
+            "merge",
+            "-q",
+            "--no-ff",
+            "--no-edit",
+            "a",
+        ]);
+        assert_eq!(names()[..2], ["a", "master"]);
+        assert!(super::ranked_bases(root).unwrap()[0].parent);
+        commit("me", "b2");
+        assert_eq!(names()[0], "a");
+
+        // the newest merge counts: master merged in after a
+        git(&[
+            "-c",
+            "user.name=me",
+            "-c",
+            "user.email=me@example.com",
+            "merge",
+            "-q",
+            "--no-ff",
+            "--no-edit",
+            "master",
+        ]);
+        assert_eq!(names()[0], "master");
     }
 
     #[test]
