@@ -585,20 +585,12 @@ impl BaseCandidate {
 /// `HEAD`'s commits. Ties go to branches with fewer commits to review, local
 /// branches, and recently updated branches.
 ///
-/// The current branch, its remote counterparts and branches that already
-/// contain `HEAD` (nothing to review) are left out.
+/// The current branch, its remote counterparts and branches that are ahead
+/// of `HEAD` (they contain all of it) are left out. A branch right at `HEAD`
+/// stays: against it, a review shows the uncommitted changes.
 fn ranked_bases(root: &Path) -> anyhow::Result<Vec<BaseCandidate>> {
     let current = git_string(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
-    let upstream = git_string(
-        root,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-    )
-    .ok();
+    let head = git_string(root, &["rev-parse", "HEAD"])?;
 
     const FIELDS: &str =
         "%(refname)%00%(objectname)%00%(authoremail)%00%(committerdate:unix)%00%(contents:subject)";
@@ -640,7 +632,7 @@ fn ranked_bases(root: &Path) -> anyhow::Result<Vec<BaseCandidate>> {
         } else {
             continue;
         };
-        if name.ends_with("/HEAD") || upstream.as_deref() == Some(name) {
+        if name.ends_with("/HEAD") {
             continue;
         }
         if let Some(current) = &current {
@@ -673,7 +665,7 @@ fn ranked_bases(root: &Path) -> anyhow::Result<Vec<BaseCandidate>> {
         else {
             continue;
         };
-        if behind == 0 {
+        if behind == 0 && *tip != head {
             continue;
         }
         let short = name.rsplit('/').next().unwrap_or(name);
@@ -775,6 +767,10 @@ fn fork_point(root: &Path, others: &[BaseCandidate]) -> Option<String> {
         return None;
     }
     let output = String::from_utf8_lossy(&output.stdout);
+    if output.trim().is_empty() {
+        // no commits of its own (yet): the branch starts right at `HEAD`
+        return git_string(root, &["rev-parse", "HEAD"]).ok();
+    }
     let commits: Vec<Vec<&str>> = output
         .lines()
         .map(|line| line.split(' ').collect())
@@ -2705,6 +2701,13 @@ mod tests {
             "master",
         ]);
         assert_eq!(names()[0], "master");
+
+        // a new branch without commits yet (only uncommitted changes) is
+        // reviewed against the branch it was started from
+        git(&["checkout", "-qb", "c", "master"]);
+        assert_eq!(names()[0], "master");
+        assert!(super::ranked_bases(root).unwrap()[0].parent);
+        assert_eq!(super::default_base(root).unwrap(), "master");
     }
 
     #[test]
